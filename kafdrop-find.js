@@ -1,149 +1,151 @@
-const puppeteer = require('puppeteer');
+import { pathToFileURL } from 'node:url';
+import yargs from 'yargs/yargs';
 
-const log = {
-    info: (msg) => {
-        if (argv.debug) {
-            console.log(msg);
-        }
-    },
-    result: (msg) => {
-        console.log(msg);
-    }
-};
-
-const argv = require('yargs/yargs')(process.argv.slice(2))
-    .usage('$0 <text-to-search> [<options>]',
-        `Kafka topic searcher.
-Looks for the string in message starting from the end of the topic offset.
-Result will be "----- <partition>:<offset> <timestamp> <URL to pgae>" followed by data entity that matches the criteria.`,
-        (yargs) => {
-            yargs
-                .option('debug', {
-                    alias: 'd',
-                    description: 'Debug or verbose mode. Displays debug info and shows browser window while working.',
-                    default: false,
-                    type: 'boolean'
-                })
-                .option('partition', {
-                    alias: 'p',
-                    description: 'Partition to look into.',
-                    default: 0,
-                    type: 'number'
-                })
-                .option('allPartitions', {
-                    alias: 'a',
-                    description: 'Specifies partition count in topic to look into all of them. If specified, option "partition" is ignored.',
-                    type: 'number'
-                })
-                .option('maxCount', {
-                    alias: 'c',
-                    description: 'Max record count to dig. By default from the end of partition or offset if specified. Ignored if both offsets ar set.',
-                    default: 1000,
-                    type: 'number'
-                })
-                .option('startOffset', {
-                    alias: 's',
-                    description: 'Offset where to start search. Note that search is performed backwards so startOffset must be greater than endOffset and can not exceed current offset. Used with option "partition" only.',
-                    type: 'number'
-                })
-                .option('endOffset', {
-                    alias: 'e',
-                    description: 'Offset where to stop the search. Note that search is performed backwards so endOffset must be less than startOffset, but can not be less than 0. Used with option "partition" only.',
-                    type: 'number'
-                })
-                .option('kafkaUrl', {
-                    alias: 'u',
-                    description: 'Kafka server URL to to use. Default is test environment.',
-                    default: 'http://my-cool-kafdrop-server.com',
-                    type: 'string'
-                })
-                .option('topic', {
-                    alias: 't',
-                    description: 'Kafka topic where to search in.',
-                    default: 'my-cool-kafka-topic',
-                    type: 'string'
-                })
-                .option('format', {
-                    alias: 'f',
-                    description: 'Message format. "AVRO" for avro message decoding.',
-                    default: 'DEFAULT',
-                    type: 'string'
-                })
-        }).version(false)
-    .alias('help', 'h')
-    .wrap(null)
-    .argv;
-
-log.info(argv);
-
-(async () => {
-    let safeToCloseBrowser = true;
-    const browser = await puppeteer.launch({headless: !argv.debug});
-    try {
-
-        const page = await browser.newPage(),
-            waitForLoad = new Promise(resolve => page.on('load', () => resolve())),
-            chunkSize = 100;
-        await page.setDefaultNavigationTimeout(0);
-
-        let currentPartition = argv.allPartitions ? 0 : argv.partition,
-            lastPartition = argv.allPartitions ? argv.allPartitions - 1 : argv.partition;
-
-        while (currentPartition <= lastPartition) {
-
-            let kafkaUrl = argv.kafkaUrl + '/topic/' + argv.topic + '/messages?partition=' + currentPartition + '&offset=0&count=' + chunkSize + '&keyFormat=DEFAULT&format=' + argv.format;
-
-            log.info('Base URL     : ' + kafkaUrl);
-            log.info('Partition    : ' + currentPartition);
-            log.info('Looking for  : ' + argv.textToSearch);
-            let currentOffset = argv.startOffset;
-            let firstOffset = 0;
-            if (currentOffset === undefined) {
-                await page.goto(kafkaUrl);
-                await waitForLoad;
-                currentOffset = await page.evaluate(() => {
-                    return document.querySelector('#lastOffset').innerHTML;
-                });
-                firstOffset = await page.evaluate(() => {
-                    return document.querySelector('#firstOffset').innerHTML;
-                });
-            }
-            log.info('Start offset : ' + currentOffset);
-
-            const endOffset = argv.endOffset ? argv.endOffset : Math.max(firstOffset, currentOffset - argv.maxCount);
-            log.info('End offset   : ' + endOffset + '\n');
-
-            while (currentOffset >= endOffset) {
-                currentOffset = currentOffset - chunkSize;
-                kafkaUrl = kafkaUrl.replace(/(offset=)[\d]+([^\d]*)/, '$1' + (currentOffset < 0 ? 0 : currentOffset) + '$2');
-                await page.goto(kafkaUrl);
-                await waitForLoad;
-                const foundData = await Promise.all(
-                    (await page.$x(".//pre[contains(text(),'" + argv.textToSearch + "')]"))
-                        .map(finding => page.evaluate(elem => elem.textContent, finding))
-                );
-                if (foundData.length > 0) {
-                    const foundDataOffsets = await Promise.all(
-                        (await page.$x(".//pre[contains(text(),'" + argv.textToSearch + "')]/parent::div/parent::div/text()[count(preceding-sibling::span)=1]"))
-                            .map(findingOffset => page.evaluate(elem => elem.textContent.match(/[\d]+/g)[0], findingOffset))
-                    );
-                    foundData.forEach((data, index) => {
-                        const directUrl = kafkaUrl.replace(/(offset=)[\d]+([^\d]*)/, '$1' + foundDataOffsets[index] + '$2')
-                            .replace(/(count=)[\d]+([^\d]*)/, '$11$2');
-                        log.result('----- ' + currentPartition + ':' + foundDataOffsets[index] + ' ' + directUrl + '\n' + data + '\n');
-                    });
+export function createCli(args) {
+    return yargs(args)
+        .scriptName('kafdrop-find')
+        .parserConfiguration({ 'duplicate-arguments-array': false })
+        .usage('$0 <text-to-search> [options]')
+        .command('$0 <textToSearch>', 'Search message bodies backwards through a Kafka topic.', (cli) => cli
+            .positional('textToSearch', { type: 'string', description: 'Literal, case-sensitive text to search for.' }))
+        .option('debug', { alias: 'd', type: 'boolean', default: false,
+            description: 'Show the browser and write diagnostic output to stderr.' })
+        .option('partition', { alias: 'p', type: 'number', default: 0,
+            description: 'Partition to search.' })
+        .option('allPartitions', { alias: 'a', type: 'number',
+            description: 'Search this many partitions, starting at 0. Ignores partition and offsets.' })
+        .option('maxCount', { alias: 'c', type: 'number', default: 1000,
+            description: 'Maximum offset span per partition. Ignored when both offsets are set.' })
+        .option('startOffset', { alias: 's', type: 'number',
+            description: 'Exclusive upper offset boundary. Defaults to the partition end offset.' })
+        .option('endOffset', { alias: 'e', type: 'number',
+            description: 'Inclusive lower offset boundary. Defaults to startOffset minus maxCount.' })
+        .option('kafkaUrl', { alias: 'u', type: 'string', default: 'http://my-cool-kafdrop-server.com',
+            description: 'Kafdrop HTTP(S) base URL, including any context path.' })
+        .option('topic', { alias: 't', type: 'string', default: 'my-cool-kafka-topic',
+            description: 'Kafka topic to search.' })
+        .option('format', { alias: 'f', type: 'string', default: 'DEFAULT',
+            description: 'Kafdrop message format, for example DEFAULT or AVRO.' })
+        .check((argv) => {
+            for (const name of ['partition', 'allPartitions', 'maxCount', 'startOffset', 'endOffset']) {
+                const value = argv[name];
+                const minimum = ['allPartitions', 'maxCount'].includes(name) ? 1 : 0;
+                if (value !== undefined && (!Number.isSafeInteger(value) || value < minimum)) {
+                    throw new Error(`--${name} must be a safe integer greater than or equal to ${minimum}.`);
                 }
             }
+            if (argv.allPartitions === undefined && argv.startOffset !== undefined
+                && argv.endOffset !== undefined && argv.startOffset < argv.endOffset) {
+                throw new Error('--startOffset must be greater than or equal to --endOffset.');
+            }
+            let url;
+            try {
+                url = new URL(argv.kafkaUrl);
+            } catch {
+                throw new Error('--kafkaUrl must be a valid HTTP(S) URL.');
+            }
+            if (!['http:', 'https:'].includes(url.protocol)) {
+                throw new Error('--kafkaUrl must be a valid HTTP(S) URL.');
+            }
+            if (!argv.textToSearch?.length || !argv.topic.trim() || !argv.format.trim()) {
+                throw new Error('Search text, topic, and format must not be empty.');
+            }
+            return true;
+        })
+        .strict()
+        .help().alias('help', 'h')
+        .version(false)
+        .wrap(null);
+}
 
-            currentPartition++;
-        }
+export function messageUrl(options, partition, offset, count) {
+    const url = new URL(options.kafkaUrl);
+    url.pathname = `${url.pathname.replace(/\/+$/, '')}/topic/${encodeURIComponent(options.topic)}/messages`;
+    url.search = new URLSearchParams({ partition, offset, count, keyFormat: 'DEFAULT', format: options.format }).toString();
+    url.hash = '';
+    return url.href;
+}
 
-    } catch (e) {
-        console.error(e);
-        safeToCloseBrowser = false;
-    } finally {
-        if (safeToCloseBrowser && !argv.debug) {
-            await browser.close();
-        }
+async function navigate(page, url) {
+    const response = await page.goto(url, { waitUntil: 'load' });
+    if (!response?.ok()) {
+        throw new Error(`Kafdrop returned HTTP ${response?.status() ?? 'unknown'} for ${url}`);
     }
-})();
+}
+
+export async function search(options, { launch, output = console.log, diagnostic = console.error } = {}) {
+    if (!launch) {
+        const { default: puppeteer } = await import('puppeteer');
+        launch = (settings) => puppeteer.launch(settings);
+    }
+    const browser = await launch({ headless: !options.debug });
+    try {
+        const page = await browser.newPage();
+        page.setDefaultNavigationTimeout(30000);
+        const firstPartition = options.allPartitions === undefined ? options.partition : 0;
+        const lastPartition = options.allPartitions === undefined ? options.partition : options.allPartitions - 1;
+
+        for (let partition = firstPartition; partition <= lastPartition; partition++) {
+            await navigate(page, messageUrl(options, partition, 0, 1));
+            const bounds = await page.evaluate(() => ({
+                first: document.querySelector('#firstOffset')?.textContent.trim(),
+                last: document.querySelector('#lastOffset')?.textContent.trim()
+            }));
+            const first = Number(bounds.first);
+            const last = Number(bounds.last);
+            if (!/^\d+$/.test(bounds.first ?? '') || !/^\d+$/.test(bounds.last ?? '')
+                || !Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first > last) {
+                throw new Error(`Cannot read offset bounds for partition ${partition}. Check the Kafdrop URL and page layout.`);
+            }
+
+            const start = options.allPartitions === undefined ? options.startOffset : undefined;
+            const end = options.allPartitions === undefined ? options.endOffset : undefined;
+            let upper = Math.min(start ?? last, last);
+            const lower = Math.max(first, end ?? upper - options.maxCount);
+            if (options.debug) {
+                diagnostic(`Partition ${partition}: searching offsets [${lower}, ${upper}) for ${JSON.stringify(options.textToSearch)}`);
+            }
+
+            while (upper > lower) {
+                const offset = Math.max(lower, upper - 100);
+                await navigate(page, messageUrl(options, partition, offset, upper - offset));
+                // Pass search text as data: quotes and XPath-like strings remain literal.
+                const matches = await page.$$eval('.message-detail', (messages, text) => messages.flatMap((message) => {
+                    const body = message.querySelector('pre');
+                    if (!body?.textContent.includes(text)) return [];
+                    const label = [...message.querySelectorAll('span')]
+                        .find((span) => span.textContent.trim() === 'Offset:');
+                    const match = label?.nextSibling?.textContent.match(/^\s*(\d+)/);
+                    if (!match) throw new Error('Cannot read the offset of a matching Kafdrop message.');
+                    return [{ offset: Number(match[1]), data: body.textContent }];
+                }), options.textToSearch);
+
+                for (const match of matches.sort((a, b) => b.offset - a.offset)) {
+                    // Kafka can return records beyond a requested span when offsets have gaps.
+                    if (match.offset >= offset && match.offset < upper) {
+                        output(`----- ${partition}:${match.offset} ${messageUrl(options, partition, match.offset, 1)}\n${match.data}\n`);
+                    }
+                }
+                upper = offset;
+            }
+        }
+    } finally {
+        await browser.close();
+    }
+}
+
+export async function main(args = process.argv.slice(2)) {
+    if (args.length === 0) {
+        createCli(['--help']).parseSync();
+        return;
+    }
+    const options = createCli(args).parseSync();
+    if (!options.help) await search(options);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+    main().catch((error) => {
+        console.error(error.message);
+        process.exitCode = 1;
+    });
+}
